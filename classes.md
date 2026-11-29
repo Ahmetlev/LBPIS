@@ -46,8 +46,10 @@ classDiagram
         +submitApplication(sessionToken: String, command: SubmitApplicationCommand) SubmitResult
         +supplementApplication(sessionToken: String, appId: UUID, command: SupplementCommand) SubmitResult
         +getMyApplications(sessionToken: String) List~Application~
+        +getApplicationForReview(sessionToken: String, appId: UUID) ApplicationReviewDetails
         +startReview(sessionToken: String, appId: UUID) Review
         +saveReviewFindings(sessionToken: String, reviewId: UUID, findings: List~FindingDto~) Review
+        +admitVisit(sessionToken: String, reviewId: UUID) Review
         +requestDocuments(sessionToken: String, reviewId: UUID) Application
         +recordProcedure(sessionToken: String, appId: UUID, recordNumber: String, date: Date) Result
         +completeApplication(sessionToken: String, appId: UUID) Application
@@ -88,8 +90,10 @@ classDiagram
     class ApplicationService {
         +submitApplication(applicantId: UUID, command: SubmitApplicationCommand) SubmitResult
         +supplementApplication(applicantId: UUID, appId: UUID, command: SupplementCommand) SubmitResult
+        +getApplicationForReview(officerId: UUID, appId: UUID) ApplicationReviewDetails
         +startReview(officerId: UUID, appId: UUID) Review
         +saveReviewFindings(officerId: UUID, reviewId: UUID, findings: List~FindingDto~) Review
+        +admitVisit(officerId: UUID, reviewId: UUID) Review
         +requestDocuments(officerId: UUID, reviewId: UUID) Application
         +recordProcedure(officerId: UUID, appId: UUID, recordNumber: String, procedureDate: Date) Result
         +completeApplication(officerId: UUID, appId: UUID) Application
@@ -170,7 +174,6 @@ classDiagram
         +Time endTime
         +bool isAvailable
         +reserve() void
-        +release() void
     }
 
     class Application {
@@ -203,6 +206,11 @@ classDiagram
         +isMandatoryKind() bool
     }
 
+    class ApplicationReviewDetails {
+        +Application application
+        +List~Document~ documents
+    }
+
     class Review {
         +UUID id
         +UUID applicationId
@@ -229,7 +237,7 @@ classDiagram
         +UUID officerId
         +String recordNumber
         +Date procedureDate
-        +DateTime issuedAt
+        +DateTime? issuedAt
         +formatConfirmation() String
     }
 
@@ -297,7 +305,7 @@ classDiagram
    * `ApplicationValidator` — выполняет формальную проверку входных команд, обязательных реквизитов анкеты, логической согласованности дат и допустимых форматов/размеров приложенных сканов документов.
    * `FingerprintingPolicy` — инкапсулирует бизнес-правила пунктов 2.1 и 2.2 дорожной карты: определяет применимость процедуры (`evaluateApplicability`), рассчитывает нормативный крайний срок (`calculateDeadline`) — **30 календарных дней со дня въезда для цели «работа» (при этом дата обращения за патентом заменяет 30-дневный срок только в том случае, если обращение за патентом происходит раньше)** либо **90 календарных дней со дня въезда для иных целей пребывания свыше 90 суток**, а также сравнивает с рассчитанным сроком дату выбранного слота (`isSlotAfterDeadline`) и фактическую дату процедуры (`checkOverdue`).
    * `ApplicationService` — координирует жизненный цикл обращения: управляет транзакциями при подаче заявки, запускает цикл проверки и возврата на доработку, контролирует наличие подтверждённого результата перед переводом заявки в статус «Завершена».
-   * `CatalogService` — отвечает за выборку свободных слотов по подразделениям и ведение справочников услуг и расписания. Для UC4 контроллер проверяет сеанс заявителя и вызывает `CatalogService.getAvailableServices()`, который читает активные услуги через `CatalogRepository.findActiveServices()`. Для выбора места `CatalogService` проверяет, что выбрана активная услуга дактилоскопии и фотографирования, читает справочник подразделений, получает свободные слоты каждого и возвращает `DivisionAvailability` с названием, адресом и временем приёма.
+   * `CatalogService` — отвечает за выборку свободных слотов по подразделениям и ведение справочников услуг и расписания. Для UC4 контроллер проверяет сеанс заявителя и вызывает `CatalogService.getAvailableServices()`, который читает активные услуги через `CatalogRepository.findActiveServices()`. Для выбора места `CatalogService` проверяет, что выбрана активная услуга дактилоскопии и фотографирования, читает справочник подразделений, получает слоты каждого через `findFreeSlots` (флаг доступности включён, начало ещё не наступило, заявок на слот нет) и возвращает `DivisionAvailability` с названием, адресом и временем приёма.
 
 3. **Слой доступа к данным и доменная модель (Repositories & Domain Entities)**
    * `ApplicationRepository` и `CatalogRepository` — изолируют логику работы с БД, включая транзакционную блокировку выбранного слота (`beginAndLockSlot`) и атомарное сохранение набора изменений (`save`, `commit`, `rollback`).
@@ -305,9 +313,13 @@ classDiagram
 
 ## Реализация ключевых бизнес-правил в методах классов
 
+* **Данные для проверки (UC13).** При открытии заявки контроллер проверяет роль через `requireOfficer` и вызывает `ApplicationService.getApplicationForReview`. Сервис загружает заявку и её вложения через `ApplicationRepository.findById` и возвращает `ApplicationReviewDetails` с анкетой и документами. `startReview` создаёт `Review` для заявки, если открытой проверки ещё нет. При первой проверке заявка переходит из «Подана» в «На проверке». После принятой доработки статус уже «На проверке».
+* **Допуск к визиту (UC10 и UC13).** Вызов `admitVisit` сохраняет решение о допуске в `Review.decision`, если все обязательные требования проверены и выполнены. Для карточки `getApplicantApplications` загружает решение текущей проверки, слот и подразделение вместе с заявкой владельца. При действующем допуске карточка показывает приглашение с адресом и временем. Проверка остаётся открытой до завершения заявки для записи предупреждения по итогам визита. `Review.decision` соответствует решению, отражённому в `REVIEW.state` ER-модели. Статус заявки остаётся «На проверке».
+* **История статусов.** Первое событие получает `eventNumber = 1`. Каждый следующий переход увеличивает номер на 1 в пределах заявки. Обновление статуса и добавление события выполняются в одной транзакции с последовательной записью переходов одной заявки.
+
 * **История заявителя.** `ApplicationController.getMyApplications` получает `applicantId` через `SessionService.requireApplicant` и вызывает `ApplicationService.getApplicantApplications`. Сервис загружает только заявки этого владельца и их историю через `ApplicationRepository.findByApplicant`. Подтверждение доступно по завершённой заявке.
-* **Отметка визита и завершение (UC15 и UC16).** Для обеих операций контроллер вызывает `requireOfficer`. При UC15 сервис сохраняет `Result` с номером записи, фактической датой и сотрудником, фиксирует предупреждение о просрочке при необходимости и сохраняет текущий статус. При UC16 сервис проверяет статус «На проверке», сохранённый результат и соответствие обязательных требований. Одной транзакцией он устанавливает дату выдачи результата, переводит заявку в «Завершена» и сохраняет событие истории. Информационное предупреждение о просрочке допускает завершение по решению сотрудника.
-* **Доработка.** Сотрудник запрашивает исправления через `requestDocuments`, когда в проверке есть хотя бы одно требование с оценкой «Требует исправления». При повторной отправке документов заявителем сервис проверяет владельца и статус «Требует дополнения». По исправленной анкете, в том числе при изменении даты или цели въезда, сервис повторно проверяет применимость услуги и пересчитывает крайний срок. Если услуга неприменима, сервис объясняет причину и сохраняет прежние данные и статус. Если услуга применима, сервис сохраняет исправления и новый срок, возвращает заявку в «На проверке» и добавляет событие истории.
+* **Отметка визита и завершение (UC15 и UC16).** Для обеих операций контроллер вызывает `requireOfficer`. При UC15 сервис проверяет допуск к визиту и отсутствие ранее сохранённого результата по этой заявке. Затем сохраняет `Result` с номером записи, фактической датой и сотрудником, фиксирует предупреждение о просрочке при необходимости и сохраняет текущий статус. Поле `issuedAt` остаётся пустым до UC16. При UC16 сервис проверяет статус «На проверке», сохранённый результат и соответствие обязательных требований. Одной транзакцией он устанавливает дату выдачи результата, закрывает текущую проверку, переводит заявку в «Завершена» и сохраняет событие истории. Информационное предупреждение о просрочке допускает завершение по решению сотрудника.
+* **Доработка.** Сотрудник запрашивает исправления через `requestDocuments`, когда в текущей проверке есть хотя бы одно требование с оценкой «Требует исправления». Запрос закрывает эту проверку и сохраняет её замечания в истории. При повторной отправке документов заявителем сервис проверяет владельца и статус «Требует дополнения». По исправленной анкете, в том числе при изменении даты или цели въезда, сервис повторно проверяет применимость услуги и пересчитывает крайний срок. Если данные некорректны или услуга неприменима, сервис объясняет причину и сохраняет прежние данные и статус. Если услуга применима, сервис сохраняет исправления и новый срок, возвращает заявку в «На проверке» и добавляет событие истории. Сотрудник открывает новую проверку текущих данных через `startReview`. Решение о допуске и завершение опираются на оценки новой проверки.
 
 * **Применимость и расчёт срока (`FingerprintingPolicy`)**
   * метод `evaluateApplicability` блокирует создание заявки при цели `WORK` (п. 2.1), если `hasPrevPrints == true`, и при цели `NON_WORK` (п. 2.2), если `stayDays <= 90`;
