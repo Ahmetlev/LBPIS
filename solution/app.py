@@ -122,7 +122,8 @@ def files_from(data):
         raise RequestError("Неизвестный тип документа.")
     output = {}
     for kind, file in files.items():
-        if not isinstance(file, dict) or file.get("mime") not in FILE_TYPES:
+        if (not isinstance(file, dict) or not isinstance(file.get("mime"), str)
+                or file["mime"] not in FILE_TYPES):
             raise RequestError("Документ должен быть в PDF, PNG или JPEG.")
         name = field(file, "name", "Имя файла", 160)
         mime = file["mime"]
@@ -147,7 +148,7 @@ def save_documents(db, app_id, files):
     )
 
 
-def transition(db, app, actor, status, comment):
+def transition(db, app, actor, status, comment, *, at=None):
     app_id = app["id"]
     number = db.execute(
         "SELECT coalesce(max(number),0)+1 FROM events WHERE application_id=?", (app_id,)
@@ -155,7 +156,7 @@ def transition(db, app, actor, status, comment):
     db.execute("UPDATE applications SET status=? WHERE id=?", (status, app_id))
     db.execute("INSERT INTO events VALUES (?,?,?,?,?,?,?)",
                (app_id, number, app["status"] if number > 1 else None,
-                status, actor, now().isoformat(), comment))
+                status, actor, (at or now()).isoformat(), comment))
 
 
 def get_application(db, app_id, user):
@@ -175,6 +176,50 @@ def free_slots(db):
     )]
 
 
+def select_slot(db, data):
+    slot_id = integer(data, "slot", "Время визита")
+    slot = next((row for row in free_slots(db) if row["id"] == slot_id), None)
+    if not slot:
+        raise RequestError("Слот уже недоступен. Выберите другое время.", HTTPStatus.CONFLICT)
+    return slot
+
+
+def appointment(db, app):
+    return db.execute(
+        """SELECT slots.starts, slots.ends, divisions.name FROM slots JOIN divisions
+           ON divisions.id=slots.division_id WHERE slots.id=?""", (app["slot_id"],)
+    ).fetchone()
+
+
+def validate_procedure(db, app, procedure, current):
+    slot = appointment(db, app)
+    start = datetime.fromisoformat(slot["starts"])
+    end = datetime.fromisoformat(slot["ends"])
+    events = dict(db.execute(
+        """SELECT status, min(time) FROM events WHERE application_id=?
+           AND status IN ('submitted','visit') GROUP BY status""", (app["id"],)
+    ).fetchall())
+    if "visit" not in events or "submitted" not in events:
+        raise RequestError("В истории отсутствует подача заявления или допуск.")
+    submitted = datetime.fromisoformat(events["submitted"])
+    admitted = datetime.fromisoformat(events["visit"])
+    if not submitted <= admitted < start:
+        raise RequestError("Время допуска не согласуется с подачей и началом визита.")
+    if current < start:
+        raise RequestError("Назначенное время визита ещё не наступило.")
+    earliest = max(date.fromisoformat(app["entered"]), submitted.date(), admitted.date(), start.date())
+    if procedure < earliest or procedure > current.date() or procedure > (end - timedelta(seconds=1)).date():
+        raise RequestError("Укажите фактическую дату в пределах назначенного визита, не позднее сегодняшнего дня.")
+
+
+def requested_changes(db, app_id):
+    return [row["kind"] for row in db.execute(
+        """SELECT kind FROM findings WHERE accepted=0 AND review_id=(
+               SELECT max(id) FROM reviews WHERE application_id=? AND decision='supplement'
+           ) ORDER BY kind""", (app_id,)
+    )]
+
+
 def review_items(db, app_id):
     """Виза проверяется, когда заявитель приложил её."""
     visa = db.execute(
@@ -186,10 +231,10 @@ def review_items(db, app_id):
 def application_view(db, app, role):
     app_id = app["id"]
     info = dict(app)
-    info["appointment"] = dict(db.execute(
-        """SELECT slots.starts, divisions.name FROM slots JOIN divisions
-           ON divisions.id=slots.division_id WHERE slots.id=?""", (app["slot_id"],)
-    ).fetchone())
+    info["appointment"] = dict(appointment(db, app))
+    info["started"] = info["appointment"]["starts"] <= now().isoformat()
+    if app["status"] == "supplement":
+        info["requested"] = requested_changes(db, app_id)
     info["documents"] = [dict(row) for row in db.execute(
         "SELECT kind,name FROM documents WHERE application_id=? ORDER BY kind", (app_id,)
     )]
@@ -209,7 +254,16 @@ def application_view(db, app, role):
         ).fetchall())
     result = db.execute("SELECT * FROM results WHERE application_id=?", (app_id,)).fetchone()
     if result and (role == "officer" or (app["status"] == "done" and result["issued"])):
-        info["result"] = dict(result)
+        try:
+            recorded = next(event["time"] for event in info["history"] if event["status"] == "issuance")
+            validate_procedure(db, app, date.fromisoformat(result["procedure_date"]),
+                               min(now(), datetime.fromisoformat(recorded)))
+            if result["issued"] and not recorded <= result["issued"] <= now().isoformat():
+                raise RequestError("Проверьте время выдачи.")
+        except (ValueError, StopIteration):
+            info["invalidResult"] = True
+        else:
+            info["result"] = dict(result)
     return info
 
 
@@ -223,10 +277,8 @@ def applicant_action(db, user, action, data):
             raise RequestError("Нужны сканы паспорта и миграционной карты.")
         if not db.execute("SELECT active FROM service WHERE id=1").fetchone()[0]:
             raise RequestError("Услуга сейчас недоступна.")
-        slot_id = integer(data, "slot", "Время визита")
-        slot = next((row for row in free_slots(db) if row["id"] == slot_id), None)
-        if not slot:
-            raise RequestError("Слот уже недоступен. Выберите другое время.")
+        slot = select_slot(db, data)
+        slot_id = slot["id"]
         app_id = db.execute(
             """INSERT INTO applications
                (applicant_id, service_id, slot_id, goal, entered, days, previous,
@@ -239,6 +291,20 @@ def applicant_action(db, user, action, data):
         app = get_application(db, app_id, user)
         transition(db, app, user["id"], "submitted", "Заявление подано")
         return {"id": app_id, "lateSlot": slot["starts"][:10] > values[-1]}
+    if action == "reschedule":
+        app = get_application(db, integer(data, "id", "Заявка"), user)
+        old = appointment(db, app)
+        if app["status"] not in ("submitted", "review") or old["starts"] > now().isoformat():
+            raise RequestError("Перенос доступен только при истечении времени до допуска.", HTTPStatus.CONFLICT)
+        slot = select_slot(db, data)
+        db.execute("UPDATE applications SET slot_id=?,visit_address=? WHERE id=?",
+                   (slot["id"], slot["address"], app["id"]))
+        db.execute("UPDATE slots SET available=0 WHERE id=?", (slot["id"],))
+        # Прошедший интервал остаётся закрытым для записи.
+        comment = (f"Перенос с {old['starts'][:16].replace('T', ' ')} "
+                   f"на {slot['starts'][:16].replace('T', ' ')}. {slot['name']}, {slot['address']}")
+        transition(db, app, user["id"], app["status"], comment)
+        return {"lateSlot": slot["starts"][:10] > app["deadline"]}
     if action == "supplement":
         app = get_application(db, integer(data, "id", "Заявка"), user)
         if app["status"] != "supplement":
@@ -250,9 +316,15 @@ def applicant_action(db, user, action, data):
             raise RequestError("Выберите либо удаление визы, либо загрузку новой визы.")
         if remove_visa and "visa" not in review_items(db, app["id"]):
             raise RequestError("В заявке нет визы для удаления.")
-        if not files and not remove_visa and values == tuple(app[k] for k in
-                                         ("goal", "entered", "days", "previous", "patent", "deadline")):
+        changed = set(files)
+        if remove_visa:
+            changed.add("visa")
+        if values != tuple(app[k] for k in ("goal", "entered", "days", "previous", "patent", "deadline")):
+            changed.add("form")
+        if not changed:
             raise RequestError("Измените анкету или приложите исправленный документ.")
+        if set(requested_changes(db, app["id"])) - changed:
+            raise RequestError("Исправьте все отмеченные пункты. Визу можно заменить или убрать.")
         slot_date = db.execute("SELECT starts FROM slots WHERE id=?", (app["slot_id"],)).fetchone()[0][:10]
         db.execute(
             """UPDATE applications SET goal=?,entered=?,days=?,previous=?,patent=?,deadline=?
@@ -281,6 +353,8 @@ def officer_action(db, user, action, data):
         return {}
     if not review:
         raise RequestError("Сначала откройте проверку заявки.")
+    if review["officer_id"] != actor:
+        raise RequestError("Проверку ведёт другой сотрудник.", HTTPStatus.FORBIDDEN)
     review_id = review["id"]
     expected = set(review_items(db, app_id))
     if status == "review" and action == "findings":
@@ -309,24 +383,36 @@ def officer_action(db, user, action, data):
     elif status == "review" and action == "admit":
         if set(findings) != expected or not all(findings.values()):
             raise RequestError("Для допуска анкета и все приложенные документы должны соответствовать.")
+        current = now()
+        if appointment(db, app)["starts"] <= current.isoformat():
+            raise RequestError("Время записи прошло. Заявителю нужно выбрать новое время в карточке заявки.",
+                               HTTPStatus.CONFLICT)
         db.execute("UPDATE reviews SET decision='admitted' WHERE id=?", (review_id,))
-        transition(db, app, actor, "visit", "Допущен к визиту")
+        transition(db, app, actor, "visit", "Допущен к визиту", at=current)
     elif status == "visit" and action == "record":
         procedure = calendar_date(data.get("date"), "Дата прохождения")
-        if not date.fromisoformat(app["entered"]) <= procedure <= now().date():
-            raise RequestError("Дата прохождения должна быть между датой въезда и текущим днём.")
+        if review["decision"] != "admitted" or set(findings) != expected or not all(findings.values()):
+            raise RequestError("Требуется положительная проверка и допуск к визиту.")
+        validate_procedure(db, app, procedure, now())
         record = field(data, "record", "Номер записи", 80)
         late = procedure.isoformat() > app["deadline"]
         db.execute("INSERT INTO results VALUES (?,?,?,?,?,NULL)",
                    (app_id, actor, record, procedure.isoformat(), int(late)))
         comment = "Дактилоскопия и фотографирование пройдены"
         if late:
+            db.execute("INSERT INTO deadline_warnings(review_id) VALUES (?)", (review_id,))
             comment += ". Срок прохождения превышен"
         transition(db, app, actor, "issuance", comment)
     elif status == "issuance" and action == "complete":
         result = db.execute("SELECT * FROM results WHERE application_id=?", (app_id,)).fetchone()
         if not result or result["issued"] or set(findings) != expected or not all(findings.values()):
             raise RequestError("Проверьте результат визита и обязательные пункты.")
+        recorded = db.execute("SELECT time FROM events WHERE application_id=? AND status='issuance'",
+                              (app_id,)).fetchone()
+        if review["decision"] != "admitted" or not recorded or recorded["time"] > now().isoformat():
+            raise RequestError("Проверьте допуск и время фиксации визита.")
+        validate_procedure(db, app, date.fromisoformat(result["procedure_date"]),
+                           datetime.fromisoformat(recorded["time"]))
         stamp = now().isoformat()
         db.execute("UPDATE results SET issued=? WHERE application_id=?", (stamp, app_id))
         db.execute("UPDATE reviews SET closed=? WHERE id=?", (stamp, review_id))
@@ -460,7 +546,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 apps = db.execute("SELECT * FROM applications ORDER BY id DESC")
             return {"role": role, "service": service,
-                    "slots": free_slots(db) if role == "applicant" and service["active"] else [],
+                    "slots": free_slots(db) if role == "applicant" else [],
                     "applications": [application_view(db, row, role) for row in apps]}
         match = re.fullmatch(r"/api/file/(\d+)/(passport|migration|visa)", path)
         if match and role != "admin":

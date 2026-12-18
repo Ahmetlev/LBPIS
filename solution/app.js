@@ -150,12 +150,17 @@ function questionnaire(item = {}) {
     ? '<label><input type="checkbox" name="removeVisa"> Убрать необязательное вложение «Виза»</label>' : '') +
     '<p class="muted">Для демонстрации используйте вымышленные файлы. PDF, PNG или JPEG до 2 МБ.</p>';
 }
+function slotOptions(deadline) {
+  return '<option value="">Выберите время</option>' + state.slots.map(slot => {
+    const warning = deadline && slot.starts.slice(0, 10) > deadline ? " · позже срока" : "";
+    return option(slot.id, slot.name + " · " + slot.address + " · " + stamp(slot.starts) + warning);
+  }).join("");
+}
 function renderApplicant() {
   const newApplication = state.service.active
     ? '<details class="card" id="new"><summary>Подать заявление</summary><p>' + esc(state.service.description) +
       '</p><form data-form="submit">' + questionnaire() + '<label>Подразделение и время<select name="slot" required>' +
-      '<option value="">Выберите время</option>' +
-      state.slots.map(slot => option(slot.id, slot.name + " · " + slot.address + " · " + stamp(slot.starts))).join("") +
+      slotOptions() +
       '</select></label><p class="muted">По п. 2.1 выберите подразделение МВД по месту нахождения либо ФГУП «ПВС» МВД России.</p>' +
       '<div class="row"><button type="button" class="secondary" data-action="preview">Проверить срок</button>' +
       (state.slots.length ? '<button>Подать заявление</button>' : '') + '</div>' +
@@ -177,10 +182,28 @@ function details(item) {
   const review = [...item.history].reverse().find(event => event.status === "supplement");
   let extra = "";
   if (state.role === "applicant" && item.status === "supplement") {
-    extra += '<p class="notice">Что исправить: ' + esc(review?.comment) + '</p><form data-form="supplement" data-id="' + item.id +
+    extra += '<p class="notice">Что исправить: ' + esc(review?.comment) + '</p><p>Отмеченные пункты: ' +
+      item.requested.map(kind => kinds[kind]).join(", ") + '.</p><form data-form="supplement" data-id="' + item.id +
       '">' + questionnaire(item) + '<button>Отправить исправления</button></form>';
   }
-  if (item.status === "visit") extra += '<p class="success">Допущен к визиту. Приходите в назначенное время.</p>';
+  if (item.started && ["submitted", "review", "supplement"].includes(item.status)) {
+    extra += '<p class="notice">Время записи прошло. До допуска заявителю нужно выбрать новое время.</p>';
+    if (state.role === "applicant" && item.status !== "supplement") {
+      extra += state.slots.length
+        ? '<form data-form="reschedule" data-id="' + item.id + '"><label>Новое время визита<select name="slot" required>' +
+          slotOptions(item.deadline) + '</select></label><button>Перенести визит</button></form>'
+        : '<p>Свободных мест пока нет. Обновите список после добавления времени приёма.</p>';
+    } else if (item.status === "supplement") {
+      extra += '<p>Выбор времени откроется после отправки исправлений.</p>';
+    }
+    if (item.status !== "supplement") extra += '<button class="secondary" data-action="refresh">Обновить список</button>';
+  }
+  if (item.status === "visit") {
+    extra += item.started
+      ? '<p class="notice">Время записи наступило. Сотрудник отмечает прохождение после обеих процедур.</p>'
+      : '<p class="success">Допущен к визиту. Приходите в назначенное время.</p>';
+  }
+  if (item.invalidResult) extra += '<p class="notice">Даты в прежней записи противоречат истории визита. Подтверждение недоступно.</p>';
   if (item.status === "issuance" && state.role === "applicant") extra += '<p class="notice">Процедура отмечена. Подтверждение готовится.</p>';
   if (item.result) {
     const result = item.result;
@@ -196,7 +219,7 @@ function details(item) {
     '. ' + esc(event.comment) + '</li>').join("");
   const slotWarning = item.status !== "done" && item.appointment.starts.slice(0, 10) > item.deadline
     ? '<p class="notice">Назначенное время визита позже крайнего срока прохождения.</p>' : "";
-  return '<p>Визит: ' + stamp(item.appointment.starts) + ' · ' + esc(item.appointment.name) + ', ' +
+  return '<p>Визит: ' + stamp(item.appointment.starts) + ' — ' + stamp(item.appointment.ends) + ' · ' + esc(item.appointment.name) + ', ' +
     esc(item.visit_address) + '</p><p>Крайний срок прохождения: <strong>' + displayDate(item.deadline) + '</strong></p>' + slotWarning +
     '<details><summary>Анкета и вложения</summary><p>Цель: ' + (item.goal === "work" ? "работа" : "другая") +
     '. Въезд: ' + displayDate(item.entered) + '. Пребывание: ' + item.days + ' дн. Прошлая процедура в РФ: ' +
@@ -210,6 +233,8 @@ function officerControls(item) {
     return '<button data-action="start" data-id="' + id + '">Начать проверку</button>';
   }
   if (item.status === "review") {
+    const accepted = item.reviewItems.every(kind => item.findings[kind] === 1);
+    const rejected = item.reviewItems.some(kind => item.findings[kind] === 0);
     const checks = item.reviewItems.map(kind => '<label>' + kinds[kind] + '<select required name="' + kind +
       '">' + option("", "Выберите оценку", !(kind in item.findings)) +
       option("yes","Соответствует",item.findings[kind] === 1) + option("no","Требует исправления",item.findings[kind] === 0) +
@@ -217,8 +242,14 @@ function officerControls(item) {
     return '<form data-form="findings" data-id="' + id + '"><div class="grid">' + checks +
       '</div><button>Сохранить оценки</button></form>' +
       '<form data-form="request" data-id="' + id + '"><label>Что исправить<textarea name="comment" maxlength="800" required></textarea></label>' +
-      '<button class="secondary">Запросить исправления</button></form><div class="row"><button data-action="admit" data-id="' +
-      id + '">Допустить к визиту</button></div>';
+      '<button class="secondary"' + (rejected ? '' : ' disabled') + '>Запросить исправления</button></form>' +
+      (item.started ? '' : '<div class="row"><button data-action="admit" data-id="' +
+      id + '"' + (accepted ? '' : ' disabled') + '>Допустить к визиту</button></div>');
+  }
+  if (item.invalidResult) return "";
+  if (item.status === "visit" && !item.started) {
+    return '<p>Отметка доступна с начала визита по времени Екатеринбурга.</p>' +
+      '<button class="secondary" data-action="refresh">Обновить заявку</button>';
   }
   if (item.status === "visit") return '<form data-form="record" data-id="' + id + '">' +
     '<div class="grid">' + dateField("date", "Дата прохождения") +
@@ -280,7 +311,7 @@ async function perform(button, operation) {
   try {
     await operation();
   } catch (error) {
-    if (error.status === 401) await refresh();
+    if (error.status === 401 || error.status === 409) await refresh();
     notify(error.message, "error");
   } finally {
     if (button) button.disabled = false;
@@ -300,9 +331,12 @@ document.addEventListener("click", event => {
     render();
   } else {
     perform(button, async () => {
+      if (action === "refresh") return refresh();
       if (action === "preview") {
         const form = button.closest("form");
-        const result = await request("preview", formQuestionnaire(form));
+        const fields = formQuestionnaire(form);
+        const result = await request("preview", fields);
+        if (JSON.stringify(fields) !== JSON.stringify(formQuestionnaire(form))) return;
         const slot = state.slots.find(s => s.id === Number(form.elements.slot.value));
         const late = slot && slot.starts.slice(0,10) > result.deadline;
         const preview = form.querySelector("[data-preview]");
@@ -319,6 +353,11 @@ document.addEventListener("click", event => {
 });
 document.addEventListener("input", event => {
   const field = event.target;
+  const preview = field.form?.querySelector("[data-preview]");
+  if (preview) {
+    preview.textContent = "";
+    preview.className = "";
+  }
   if (field.matches("[data-date-typed]")) formatDateInput(field);
 });
 document.addEventListener("pointerdown", event => {
@@ -333,6 +372,12 @@ document.addEventListener("pointerdown", event => {
 });
 document.addEventListener("change", event => {
   const field = event.target;
+  if (field.closest('form[data-form="findings"]')) {
+    const card = field.closest("section");
+    card.querySelectorAll('button[data-action="admit"], form[data-form="request"] button')
+      .forEach(button => { button.disabled = true; });
+    notify("Сохраните оценки перед принятием решения.", "notice");
+  }
   if (field.matches("[data-date-picker]") && field.value) {
     const input = field.closest("[data-date-field]").querySelector("[data-date-typed]");
     input.value = displayDate(field.value) + (field.type === "datetime-local" ? " " + field.value.slice(11,16) : "");
@@ -348,6 +393,13 @@ document.addEventListener("submit", event => {
     let data = Object.fromEntries(new FormData(form));
     if (form.dataset.id) data.id = Number(form.dataset.id);
     if (action === "applicant-login") action = event.submitter.value;
+    if (action === "reschedule") {
+      data.slot = Number(data.slot);
+      const item = state.applications.find(row => row.id === data.id);
+      const slot = state.slots.find(row => row.id === data.slot);
+      if (slot.starts.slice(0, 10) > item.deadline &&
+          !window.confirm("Новое время позже крайнего срока. Перенести визит?")) return;
+    }
     if (action === "submit" || action === "supplement") {
       const fields = formQuestionnaire(form);
       if (action === "submit") {

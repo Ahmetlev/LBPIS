@@ -44,6 +44,12 @@ CREATE TABLE IF NOT EXISTS findings (
  review_id INTEGER NOT NULL REFERENCES reviews(id), kind TEXT NOT NULL,
  accepted INTEGER NOT NULL CHECK(accepted IN (0,1)), PRIMARY KEY(review_id,kind)
 );
+-- Информационная оценка не входит в набор обязательных проверок документов.
+CREATE TABLE IF NOT EXISTS deadline_warnings (
+ review_id INTEGER PRIMARY KEY REFERENCES reviews(id),
+ requirement_code TEXT NOT NULL DEFAULT 'DEADLINE_CHECK' CHECK(requirement_code='DEADLINE_CHECK'),
+ assessment TEXT NOT NULL DEFAULT 'Предупреждение' CHECK(assessment='Предупреждение')
+);
 CREATE TABLE IF NOT EXISTS events (
  application_id INTEGER NOT NULL REFERENCES applications(id), number INTEGER NOT NULL,
  previous_status TEXT, status TEXT NOT NULL, actor_id INTEGER NOT NULL REFERENCES users(id),
